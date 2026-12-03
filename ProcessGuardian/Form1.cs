@@ -11,7 +11,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
+using System.ComponentModel;
+using Microsoft.Win32.SafeHandles;
 
 namespace ProcessGuardian
 {
@@ -50,13 +53,29 @@ namespace ProcessGuardian
         private int startupDelaySec = 0;
         private Dictionary<string, DateTime> lastResponseTime = new Dictionary<string, DateTime>();
 
+        private NumericUpDown numInterval;
+        private NumericUpDown numMem;
+        private NumericUpDown numDelay;
+        private NumericUpDown numHang;
+        private CheckBox chkEventLog;
+        private CheckBox chkHang;
+        private TextBox txtWebhook;
+        // 생성 중(슬롯을 읽기 전)에는 저장하지 않는다 — 빈 슬롯 목록으로 저장된 경로를 덮어쓰지 않도록.
+        private bool isApplyingSettings = true;
+        private string? settingsLoadError;
+        private readonly int uiThreadId = Environment.CurrentManagedThreadId;
+
         public Form1()
         {
             InitializeComponent();
             CheckAdminStatus();
             DetectSystemLanguage();
+            // 설정값을 먼저 읽어야 설정 컨트롤이 저장된 값으로 만들어진다(이전에는 기본값이 표시됨).
+            LoadScalarSettings();
             InitializeModernUI();
-            LoadSettings();
+            if (settingsLoadError != null) Log($"Failed to load settings: {settingsLoadError}", ColorStatusStopped);
+            LoadSlots();
+            isApplyingSettings = false;
             StartMonitoring();
             UpdateUITexts();
             Log(isAdmin ? "System started with Administrator privileges." : "System started with User privileges. (Some monitoring might be limited)",
@@ -161,7 +180,7 @@ namespace ProcessGuardian
             settingsPanel.Paint += (s, e) =>
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                var rp = GetRoundedRectanglePath(settingsPanel.ClientRectangle, 12);
+                using var rp = GetRoundedRectanglePath(settingsPanel.ClientRectangle, 12);
                 settingsPanel.Region = new Region(rp);
                 using var pen = new Pen(Color.FromArgb(50, 50, 62), 1);
                 e.Graphics.DrawPath(pen, rp);
@@ -196,34 +215,34 @@ namespace ProcessGuardian
             settingsPanel.Controls.Add(comboLang);
 
             lblInterval = new Label { Location = new Point(158, 31), AutoSize = true, ForeColor = lblC, Font = lf };
-            NumericUpDown numInterval = new NumericUpDown
+            numInterval = new NumericUpDown
             {
                 Location = new Point(228, 28),
                 Width = 46,
-                Minimum = 1, Maximum = 60,
-                Value = Math.Max(1, monitoringInterval / 1000),
+                Minimum = SettingsLimits.MinIntervalSec, Maximum = SettingsLimits.MaxIntervalSec,
+                Value = SettingsLimits.ClampIntervalSec(monitoringInterval / 1000),
                 BackColor = Color.FromArgb(22, 22, 28),
                 ForeColor = ColorText,
                 BorderStyle = BorderStyle.FixedSingle,
                 Font = lf
             };
-            numInterval.ValueChanged += (s, e) => { monitoringInterval = (int)numInterval.Value * 1000; };
+            numInterval.ValueChanged += (s, e) => { monitoringInterval = (int)numInterval.Value * 1000; SaveSettingsFromUI(); };
             Label lblIntervalUnit = new Label { Text = "초", Location = new Point(276, 31), AutoSize = true, ForeColor = lblC, Font = uf };
             settingsPanel.Controls.AddRange(new Control[] { lblInterval, numInterval, lblIntervalUnit });
 
             Label lblMem = new Label { Text = "메모리 경고 임계값:", Location = new Point(296, 31), AutoSize = true, ForeColor = lblC, Font = lf };
-            NumericUpDown numMem = new NumericUpDown
+            numMem = new NumericUpDown
             {
                 Location = new Point(416, 28),
                 Width = 56,
-                Minimum = 512, Maximum = 16384,
-                Value = memoryThresholdMB,
+                Minimum = SettingsLimits.MinMemoryMB, Maximum = SettingsLimits.MaxMemoryMB,
+                Value = SettingsLimits.ClampMemoryMB(memoryThresholdMB),
                 BackColor = Color.FromArgb(22, 22, 28),
                 ForeColor = ColorText,
                 BorderStyle = BorderStyle.FixedSingle,
                 Font = lf
             };
-            numMem.ValueChanged += (s, e) => { memoryThresholdMB = (int)numMem.Value; };
+            numMem.ValueChanged += (s, e) => { memoryThresholdMB = (int)numMem.Value; SaveSettingsFromUI(); };
             Label lblMemUnit = new Label { Text = "MB", Location = new Point(475, 31), AutoSize = true, ForeColor = lblC, Font = uf };
             settingsPanel.Controls.AddRange(new Control[] { lblMem, numMem, lblMemUnit });
 
@@ -243,25 +262,25 @@ namespace ProcessGuardian
             settingsPanel.Controls.Add(chkAutoStart);
 
             Label lblDelay = new Label { Text = "시작 지연:", Location = new Point(215, 74), AutoSize = true, ForeColor = lblC, Font = lf };
-            NumericUpDown numDelay = new NumericUpDown
+            numDelay = new NumericUpDown
             {
                 Location = new Point(272, 71),
                 Width = 46,
-                Minimum = 0, Maximum = 300,
-                Value = startupDelaySec,
+                Minimum = SettingsLimits.MinStartupDelaySec, Maximum = SettingsLimits.MaxStartupDelaySec,
+                Value = SettingsLimits.ClampStartupDelaySec(startupDelaySec),
                 BackColor = Color.FromArgb(22, 22, 28),
                 ForeColor = ColorText,
                 BorderStyle = BorderStyle.FixedSingle,
                 Font = lf
             };
-            numDelay.ValueChanged += (s, e) => { startupDelaySec = (int)numDelay.Value; };
+            numDelay.ValueChanged += (s, e) => { startupDelaySec = (int)numDelay.Value; SaveSettingsFromUI(); };
             Label lblDelayDesc = new Label { Text = "초  (부팅 후 감시 시작까지 대기)", Location = new Point(321, 74), AutoSize = true, ForeColor = dimC, Font = uf };
             settingsPanel.Controls.AddRange(new Control[] { lblDelay, numDelay, lblDelayDesc });
 
             // ── 모니터링 ───────────────────────────────────────────
             AddSectionHeader(settingsPanel, "모니터링", 12, 99, secC, secF);
 
-            CheckBox chkEventLog = new CheckBox
+            chkEventLog = new CheckBox
             {
                 Text = "이벤트 로그 기록 (Windows 이벤트 뷰어)",
                 Location = new Point(12, 117),
@@ -270,10 +289,10 @@ namespace ProcessGuardian
                 Font = lf
             };
             chkEventLog.Checked = useWindowsEventLog;
-            chkEventLog.CheckedChanged += (s, e) => { useWindowsEventLog = chkEventLog.Checked; Properties.Settings.Default.UseWindowsEventLog = useWindowsEventLog; };
+            chkEventLog.CheckedChanged += (s, e) => { useWindowsEventLog = chkEventLog.Checked; SaveSettingsFromUI(); };
             settingsPanel.Controls.Add(chkEventLog);
 
-            CheckBox chkHang = new CheckBox
+            chkHang = new CheckBox
             {
                 Text = "응답 없음 감지",
                 Location = new Point(12, 137),
@@ -282,25 +301,25 @@ namespace ProcessGuardian
                 Font = lf
             };
             chkHang.Checked = useHangDetection;
-            chkHang.CheckedChanged += (s, e) => { useHangDetection = chkHang.Checked; Properties.Settings.Default.UseHangDetection = useHangDetection; };
+            chkHang.CheckedChanged += (s, e) => { useHangDetection = chkHang.Checked; SaveSettingsFromUI(); };
             settingsPanel.Controls.Add(chkHang);
 
             Label lblHangDesc = new Label { Text = "— 실행 중이어도 프로세스가 응답 없으면 감지", Location = new Point(122, 138), AutoSize = true, ForeColor = dimC, Font = uf };
             settingsPanel.Controls.Add(lblHangDesc);
 
             Label lblHang = new Label { Text = "응답 대기:", Location = new Point(356, 138), AutoSize = true, ForeColor = lblC, Font = lf };
-            NumericUpDown numHang = new NumericUpDown
+            numHang = new NumericUpDown
             {
                 Location = new Point(416, 135),
                 Width = 46,
-                Minimum = 5, Maximum = 300,
-                Value = hangTimeoutSec,
+                Minimum = SettingsLimits.MinHangTimeoutSec, Maximum = SettingsLimits.MaxHangTimeoutSec,
+                Value = SettingsLimits.ClampHangTimeoutSec(hangTimeoutSec),
                 BackColor = Color.FromArgb(22, 22, 28),
                 ForeColor = ColorText,
                 BorderStyle = BorderStyle.FixedSingle,
                 Font = lf
             };
-            numHang.ValueChanged += (s, e) => { hangTimeoutSec = (int)numHang.Value; };
+            numHang.ValueChanged += (s, e) => { hangTimeoutSec = (int)numHang.Value; SaveSettingsFromUI(); };
             Label lblHangUnit = new Label { Text = "초", Location = new Point(465, 138), AutoSize = true, ForeColor = lblC, Font = uf };
             settingsPanel.Controls.AddRange(new Control[] { lblHang, numHang, lblHangUnit, lblHangDesc });
 
@@ -349,7 +368,7 @@ namespace ProcessGuardian
                 Size = new Size(572, 28),
                 BackColor = Color.Transparent
             };
-            TextBox txtWebhook = new TextBox
+            txtWebhook = new TextBox
             {
                 Text = webhookUrl,
                 Location = new Point(0, 0),
@@ -361,7 +380,7 @@ namespace ProcessGuardian
                 Font = new Font("Segoe UI", 8F),
                 PlaceholderText = "https://hooks.slack.com/...   (비워두면 알림 없음)"
             };
-            txtWebhook.Leave += (s, e) => { webhookUrl = txtWebhook.Text; Properties.Settings.Default.WebhookUrl = webhookUrl; };
+            txtWebhook.Leave += (s, e) => { webhookUrl = txtWebhook.Text; SaveSettingsFromUI(); };
             webhookPanel.Controls.Add(txtWebhook);
             this.Controls.Add(webhookPanel);
 
@@ -452,7 +471,7 @@ namespace ProcessGuardian
             if (index >= 0 && index < slots.Count)
             {
                 var slot = slots[index];
-                if (slot.Card != null) flowSlots.Controls.Remove(slot.Card);
+                RemoveSlotCard(slot);
                 slots.RemoveAt(index);
                 SaveSettings();
                 Log($"Slot {index + 1} removed (Remaining: {slots.Count})");
@@ -480,8 +499,8 @@ namespace ProcessGuardian
                     if (index < slots.Count) {
                         var slot = slots[index];
                         slot.Path = ofd.FileName;
-                        slot.FailureCount = 0;
-                        slot.IsBackingOff = false;
+                        slot.Restart.Reset();
+                        slot.UnverifiedWarned = false;
                         if (slot.PathBox != null) slot.PathBox.Text = ofd.FileName;
                         if (slot.StatusText != null) slot.StatusText.Text = GetStr("Loaded");
                         if (slot.Led != null) { slot.Led.Tag = "warning"; slot.Led.Invalidate(); }
@@ -501,124 +520,199 @@ namespace ProcessGuardian
         private void StartMonitoring()
         {
             cts = new CancellationTokenSource();
-            Task.Run(() => MonitorLoopAsync(cts.Token));
+            int delaySec = startupDelaySec;
+            if (delaySec > 0) Log($"Startup delay: monitoring starts in {delaySec}s.");
+            CancellationToken token = cts.Token;
+            Task.Run(() => MonitorLoopAsync(delaySec, token));
             Log("Monitoring loop started.", ColorStatusRunning);
         }
 
-        private async Task MonitorLoopAsync(CancellationToken token)
-        {
-            while (!token.IsCancellationRequested)
-            {
-                try
-                {
-                    for (int i = 0; i < slots.Count; i++)
-                    {
-                        var slot = slots[i];
-                        if (string.IsNullOrWhiteSpace(slot.Path)) continue;
-                        if (slot.IsBackingOff && DateTime.Now < slot.NextCheckTime) continue;
-
-                        bool isRunning = IsProcessRunning(slot.Path);
-
-                        if (this.IsHandleCreated)
-                        {
-                            this.Invoke(new Action(() => {
-                                if (isRunning)
-                                {
-                                    if (slot.Led != null) { slot.Led.Tag = "running"; slot.Led.Invalidate(); }
-                                    if (slot.StatusText != null) { slot.StatusText.Text = GetStr("Running"); slot.StatusText.ForeColor = ColorStatusRunning; }
-                                    slot.FailureCount = 0;
-                                    slot.IsBackingOff = false;
-                                    CheckProcessResources(slot);
-                                }
-                                else
-                                {
-                                    if (slot.Led != null) { slot.Led.Tag = "stopped"; slot.Led.Invalidate(); }
-                                    if (slot.StatusText != null) { slot.StatusText.Text = GetStr("Restarting"); slot.StatusText.ForeColor = ColorStatusStopped; }
-                                    AttemptRecovery(slot);
-                                }
-                            }));
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"Monitor Loop Error: {ex.Message}");
-                }
-                await Task.Delay(monitoringInterval, token);
-            }
-        }
-
-        private bool IsProcessRunning(string targetPath)
+        private async Task MonitorLoopAsync(int startupDelay, CancellationToken token)
         {
             try
             {
-                string targetName = Path.GetFileNameWithoutExtension(targetPath);
-                Process[] processes = Process.GetProcessesByName(targetName);
-                foreach (var p in processes)
+                // 시작 지연은 "부팅 후 감시 시작까지 대기"이다. 예전에는 재시작할 때마다 UI 스레드에서
+                // Thread.Sleep 해 최대 300초 동안 창·트레이가 멈췄다.
+                if (startupDelay > 0) await Task.Delay(TimeSpan.FromSeconds(startupDelay), token);
+
+                while (!token.IsCancellationRequested)
                 {
                     try
                     {
-                        if (string.Equals(p.MainModule?.FileName, targetPath, StringComparison.OrdinalIgnoreCase))
-                            return true;
+                        CheckAllSlots(token);
                     }
-                    catch { }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        Log($"Monitor loop error: {ex.Message}", ColorStatusStopped);
+                        LogToFile($"Monitor loop error: {ex}");
+                    }
+                    // 설정 파일·가져오기 값이 0 이하이면 Task.Delay가 바쁜 루프(0)·무한 대기(-1)·예외(음수)가 된다.
+                    await Task.Delay(SettingsLimits.ClampIntervalSec(monitoringInterval / 1000) * 1000, token);
                 }
             }
-            catch { }
-            return false;
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // 종료 중 — 정상.
+            }
+        }
+
+        private void CheckAllSlots(CancellationToken token)
+        {
+            if (!this.IsHandleCreated || this.IsDisposed) return;
+
+            // slots는 UI 스레드에서 추가·삭제되므로 스냅샷을 UI 스레드에서 떠 온다.
+            ProcessSlot[] snapshot = (ProcessSlot[])this.Invoke(new Func<ProcessSlot[]>(() => slots.ToArray()));
+
+            foreach (var slot in snapshot)
+            {
+                if (token.IsCancellationRequested) return;
+                string path = slot.Path;
+                if (string.IsNullOrWhiteSpace(path)) continue;
+                if (slot.Restart.ShouldSkipCheck(DateTime.Now)) continue;
+
+                ProcessMatch match = FindTargetProcess(path);
+
+                this.Invoke(new Action(() => {
+                    // 종료가 시작됐거나, 확인하는 사이 슬롯이 삭제·변경됐으면 재시작하지 않는다.
+                    if (token.IsCancellationRequested || !slots.Contains(slot) || slot.Path != path) return;
+                    ApplyCheckResult(slot, match);
+                }));
+            }
+        }
+
+        private void ApplyCheckResult(ProcessSlot slot, ProcessMatch match)
+        {
+            switch (match)
+            {
+                case ProcessMatch.Running:
+                    if (slot.Led != null) { slot.Led.Tag = "running"; slot.Led.Invalidate(); }
+                    if (slot.StatusText != null) { slot.StatusText.Text = GetStr("Running"); slot.StatusText.ForeColor = ColorStatusRunning; }
+                    slot.Restart.RecordRunning();
+                    slot.UnverifiedWarned = false;
+                    CheckProcessResources(slot);
+                    break;
+
+                case ProcessMatch.Unverifiable:
+                    if (slot.Led != null) { slot.Led.Tag = "warning"; slot.Led.Invalidate(); }
+                    if (slot.StatusText != null) { slot.StatusText.Text = GetStr("Unverified"); slot.StatusText.ForeColor = ColorStatusWarning; }
+                    if (!slot.UnverifiedWarned)
+                    {
+                        slot.UnverifiedWarned = true;
+                        string msg = $"{Path.GetFileName(slot.Path)} is running but its path could not be verified (access denied). Not restarting to avoid duplicates. Run Guardian as administrator for precise matching.";
+                        Log(msg, ColorStatusWarning);
+                        LogToFile(msg);
+                    }
+                    break;
+
+                default:
+                    if (slot.Led != null) { slot.Led.Tag = "stopped"; slot.Led.Invalidate(); }
+                    if (slot.StatusText != null) { slot.StatusText.Text = GetStr("Restarting"); slot.StatusText.ForeColor = ColorStatusStopped; }
+                    AttemptRecovery(slot);
+                    break;
+            }
+        }
+
+        /// <summary>
+        /// 같은 이름의 프로세스 중 경로가 일치하는 것이 있는지 본다.
+        /// Process.MainModule은 관리자 권한·다른 사용자 프로세스에서 접근 거부(Win32Exception)를 던져
+        /// 예전에는 "실행 안 됨"으로 판정되고 주기마다 중복 실행됐다. 제한 조회 권한으로 경로를 읽고,
+        /// 그래도 거부되면 Unverifiable로 돌려준다.
+        /// </summary>
+        private static ProcessMatch FindTargetProcess(string targetPath)
+        {
+            Process[] processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(targetPath));
+            try
+            {
+                return ProcessPathMatcher.Evaluate(targetPath, processes, GetProcessImagePath);
+            }
+            finally
+            {
+                foreach (var p in processes) p.Dispose();
+            }
+        }
+
+        private static string GetProcessImagePath(Process process)
+        {
+            using SafeProcessHandle handle = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, process.Id);
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error == NativeMethods.ERROR_INVALID_PARAMETER) throw new InvalidOperationException("Process has exited.");
+                throw new Win32Exception(error);
+            }
+
+            var buffer = new StringBuilder(32767);
+            int size = buffer.Capacity;
+            if (!NativeMethods.QueryFullProcessImageName(handle, 0, buffer, ref size))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return buffer.ToString(0, size);
         }
 
         private void AttemptRecovery(ProcessSlot slot)
         {
+            string name = Path.GetFileName(slot.Path);
+            bool started = false;
             try
             {
                 if (!string.IsNullOrWhiteSpace(slot.PreScript)) RunScript(slot.PreScript);
 
-                if (startupDelaySec > 0 && slot.FailureCount == 0)
-                {
-                    Log($"Waiting {startupDelaySec}s before starting {Path.GetFileName(slot.Path)}...");
-                    Thread.Sleep(startupDelaySec * 1000);
-                }
-
                 ProcessStartInfo psi = new ProcessStartInfo(slot.Path);
                 if (!string.IsNullOrWhiteSpace(slot.Args)) psi.Arguments = slot.Args;
-                Process.Start(psi);
+                using (Process.Start(psi)) { }
+                started = true;
 
                 if (!string.IsNullOrWhiteSpace(slot.PostScript)) RunScript(slot.PostScript);
 
-                Log($"Recovered: {Path.GetFileName(slot.Path)}", ColorStatusRunning);
-                LogToFile($"Recovered: {Path.GetFileName(slot.Path)}");
-                trayIcon.ShowBalloonTip(1000, "Guardian Alert", $"{Path.GetFileName(slot.Path)} " + GetStr("Recovered"), ToolTipIcon.Warning);
-                slot.FailureCount = 0;
+                Log($"Recovered: {name}", ColorStatusRunning);
+                LogToFile($"Recovered: {name}");
+                trayIcon.ShowBalloonTip(1000, "Guardian Alert", $"{name} " + GetStr("Recovered"), ToolTipIcon.Warning);
             }
             catch (Exception ex)
             {
-                slot.FailureCount++;
-                Log($"Failed to restart {Path.GetFileName(slot.Path)}: {ex.Message}", ColorStatusStopped);
-                LogToFile($"Failed to restart {Path.GetFileName(slot.Path)}: {ex.Message}");
+                Log($"Failed to restart {name}: {ex.Message}", ColorStatusStopped);
+                LogToFile($"Failed to restart {name}: {ex.Message}");
+            }
 
-                if (slot.FailureCount >= 3)
-                {
-                    slot.IsBackingOff = true;
-                    slot.NextCheckTime = DateTime.Now.AddSeconds(monitoringInterval * 10 / 1000);
-                    Log($"Threshold reached for {Path.GetFileName(slot.Path)}. Entering backoff mode.", ColorStatusWarning);
-                    LogToFile($"Backoff: {Path.GetFileName(slot.Path)}");
-                    if (slot.Led != null) { slot.Led.Tag = "warning"; slot.Led.Invalidate(); }
-                    if (slot.StatusText != null) slot.StatusText.Text = "ERROR (LIMIT)";
-                }
+            // 시작에 성공해도 다음 감시 때 실행 중으로 관찰되기 전까지는 연속 재시작으로 센다(크래시 루프 백오프).
+            if (slot.Restart.RecordRestartAttempt(DateTime.Now, TimeSpan.FromMilliseconds(monitoringInterval)))
+            {
+                string reason = started
+                    ? $"{name} exited right after {slot.Restart.ConsecutiveRestarts} consecutive restarts (crash loop)"
+                    : $"Threshold reached for {name}";
+                Log($"{reason}. Entering backoff mode.", ColorStatusWarning);
+                LogToFile($"Backoff: {name} ({reason})");
+                WriteToWindowsEventLog($"Backoff: {name} ({reason})");
+                if (slot.Led != null) { slot.Led.Tag = "warning"; slot.Led.Invalidate(); }
+                if (slot.StatusText != null) slot.StatusText.Text = "ERROR (LIMIT)";
             }
         }
 
         private void CheckProcessResources(ProcessSlot slot)
         {
-            try {
-                string targetName = Path.GetFileNameWithoutExtension(slot.Path);
-                Process[] p = Process.GetProcessesByName(targetName);
-                foreach (var proc in p) {
-                    if (string.Equals(proc.MainModule?.FileName, slot.Path, StringComparison.OrdinalIgnoreCase)) {
+            Process[] processes;
+            try { processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(slot.Path)); }
+            catch (Exception ex) { Log($"Resource check failed for {Path.GetFileName(slot.Path)}: {ex.Message}", ColorStatusWarning); return; }
+
+            string target = ProcessPathMatcher.Normalize(slot.Path);
+            foreach (var proc in processes)
+            {
+                using (proc)
+                {
+                    try
+                    {
+                        if (!string.Equals(ProcessPathMatcher.Normalize(GetProcessImagePath(proc)), target, StringComparison.OrdinalIgnoreCase)) continue;
+                    }
+                    catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+                    {
+                        continue; // 경로 확인 불가·이미 종료 — 리소스 측정 대상에서 제외.
+                    }
+
+                    try
+                    {
                         long memMB = proc.WorkingSet64 / 1024 / 1024;
                         slot.LastMemoryMB = memMB;
-                        try { proc.Refresh(); slot.LastCpuPercent = proc.TotalProcessorTime.TotalMilliseconds; } catch { }
+                        try { proc.Refresh(); slot.LastCpuPercent = proc.TotalProcessorTime.TotalMilliseconds; }
+                        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or NotSupportedException) { /* CPU 시간은 표시용 — 권한 없으면 생략 */ }
 
                         if (memMB > memoryThresholdMB) {
                             Log($"[Watchdog] Resource Alert: {Path.GetFileName(slot.Path)} memory usage is high ({memMB}MB).", ColorStatusWarning);
@@ -635,8 +729,12 @@ namespace ProcessGuardian
                             }
                         }
                     }
+                    catch (InvalidOperationException)
+                    {
+                        // 측정 도중 프로세스 종료 — 다음 감시 주기에 재시작 판정.
+                    }
                 }
-            } catch { }
+            }
         }
 
         private bool CheckProcessResponding(Process process)
@@ -692,22 +790,35 @@ namespace ProcessGuardian
             try { File.AppendAllText(logFilePath, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {message}{Environment.NewLine}"); } catch { }
         }
 
-        private void LoadSettings()
+        /// <summary>UI 생성 전에 읽어야 하는 단일 값 설정. 범위를 벗어난 값은 잘라서 쓴다.</summary>
+        private void LoadScalarSettings()
         {
             try {
-                monitoringInterval = Properties.Settings.Default.MonitoringInterval * 1000;
-                memoryThresholdMB = Properties.Settings.Default.MemoryThresholdMB;
-                logFilePath = Properties.Settings.Default.LogFilePath;
-                hangTimeoutSec = Properties.Settings.Default.HangTimeoutSec;
-                startupDelaySec = Properties.Settings.Default.StartupDelaySec;
+                var s = Properties.Settings.Default;
+                monitoringInterval = SettingsLimits.ClampIntervalSec(s.MonitoringInterval) * 1000;
+                memoryThresholdMB = SettingsLimits.ClampMemoryMB(s.MemoryThresholdMB);
+                logFilePath = s.LogFilePath ?? "";
+                // 예전에는 아래 세 값을 읽지 않아, 슬롯을 바꿔 저장하는 순간 Webhook URL·이벤트 로그·응답 감지 설정이 기본값으로 덮어써졌다.
+                webhookUrl = s.WebhookUrl ?? "";
+                useWindowsEventLog = s.UseWindowsEventLog;
+                useHangDetection = s.UseHangDetection;
+                hangTimeoutSec = SettingsLimits.ClampHangTimeoutSec(s.HangTimeoutSec);
+                startupDelaySec = SettingsLimits.ClampStartupDelaySec(s.StartupDelaySec);
+            } catch (Exception ex) {
+                settingsLoadError = ex.Message;
+            }
+        }
 
+        private void LoadSlots()
+        {
+            try {
                 string pathsJson = Properties.Settings.Default.Paths;
 
                 if (!string.IsNullOrEmpty(pathsJson) && pathsJson != "[]")
                 {
                     var slotsData = JsonSerializer.Deserialize<List<SlotData>>(pathsJson);
                     if (slotsData != null)
-                        foreach (var sd in slotsData) AddNewSlot(sd.Path, sd.Args);
+                        foreach (var sd in slotsData) AddNewSlot(sd.Path ?? "", sd.Args ?? "");
                 }
                 else
                 {
@@ -721,7 +832,17 @@ namespace ProcessGuardian
                     for (int i = 0; i < 5; i++)
                         if (!string.IsNullOrEmpty(savedPaths[i])) AddNewSlot(savedPaths[i]);
                 }
-            } catch { }
+            } catch (Exception ex) {
+                Log($"Failed to load saved slots: {ex.Message}", ColorStatusStopped);
+                LogToFile($"Failed to load saved slots: {ex}");
+            }
+        }
+
+        /// <summary>설정 컨트롤 변경 시 즉시 저장. 예전에는 값만 바뀌고 저장되지 않아 재시작하면 사라졌다.</summary>
+        private void SaveSettingsFromUI()
+        {
+            if (isApplyingSettings) return;
+            SaveSettings();
         }
 
         private void SaveSettings()
@@ -741,13 +862,41 @@ namespace ProcessGuardian
                 Properties.Settings.Default.HangTimeoutSec = hangTimeoutSec;
                 Properties.Settings.Default.StartupDelaySec = startupDelaySec;
                 Properties.Settings.Default.Save();
-            } catch { }
+            } catch (Exception ex) {
+                Log($"Failed to save settings: {ex.Message}", ColorStatusStopped);
+                LogToFile($"Failed to save settings: {ex}");
+            }
+        }
+
+        /// <summary>가져오기 등으로 필드가 바뀐 뒤 설정 컨트롤 표시를 맞춘다.</summary>
+        private void SyncSettingsControls()
+        {
+            isApplyingSettings = true;
+            try {
+                numInterval.Value = SettingsLimits.ClampIntervalSec(monitoringInterval / 1000);
+                numMem.Value = SettingsLimits.ClampMemoryMB(memoryThresholdMB);
+                numDelay.Value = SettingsLimits.ClampStartupDelaySec(startupDelaySec);
+                numHang.Value = SettingsLimits.ClampHangTimeoutSec(hangTimeoutSec);
+                chkEventLog.Checked = useWindowsEventLog;
+                chkHang.Checked = useHangDetection;
+                txtWebhook.Text = webhookUrl;
+            } finally {
+                isApplyingSettings = false;
+            }
+        }
+
+        private void RemoveSlotCard(ProcessSlot slot)
+        {
+            if (slot.Card == null) return;
+            flowSlots.Controls.Remove(slot.Card);
+            slot.Card.Dispose();
+            slot.Card = null;
         }
 
         private void ExportSettings()
         {
             try {
-                SaveFileDialog sfd = new SaveFileDialog { Filter = "JSON files (*.json)|*.json", FileName = "ProcessGuardian_Config.json" };
+                using SaveFileDialog sfd = new SaveFileDialog { Filter = "JSON files (*.json)|*.json", FileName = "ProcessGuardian_Config.json" };
                 if (sfd.ShowDialog() == DialogResult.OK) {
                     var config = new {
                         version = "1.6.1",
@@ -767,27 +916,24 @@ namespace ProcessGuardian
         private void ImportSettings()
         {
             try {
-                OpenFileDialog ofd = new OpenFileDialog { Filter = "JSON files (*.json)|*.json" };
+                using OpenFileDialog ofd = new OpenFileDialog { Filter = "JSON files (*.json)|*.json" };
                 if (ofd.ShowDialog() == DialogResult.OK) {
-                    string json = File.ReadAllText(ofd.FileName);
-                    using var doc = JsonDocument.Parse(json);
-                    var root = doc.RootElement;
+                    // 파일 전체를 먼저 검증한다. 예전에는 기존 슬롯을 지운 뒤 항목을 읽다가 예외가 나면
+                    // 슬롯이 일부만 남은 채 저장되지 않은 상태가 됐다.
+                    ImportedConfig config = ConfigImport.Parse(File.ReadAllText(ofd.FileName));
 
-                    if (root.TryGetProperty("slots", out var slotsElem)) {
-                        foreach (var slot in slots) if (slot.Card != null) flowSlots.Controls.Remove(slot.Card);
+                    if (config.Slots != null) {
+                        foreach (var slot in slots) RemoveSlotCard(slot);
                         slots.Clear();
-                        foreach (var slotElem in slotsElem.EnumerateArray()) {
-                            string p = slotElem.GetProperty("path").GetString() ?? "";
-                            string a = slotElem.TryGetProperty("args", out var ap) ? ap.GetString() ?? "" : "";
-                            AddNewSlot(p, a);
-                        }
+                        foreach (var sd in config.Slots) AddNewSlot(sd.Path, sd.Args);
                     }
-                    if (root.TryGetProperty("monitoringInterval", out var iv)) monitoringInterval = iv.GetInt32() * 1000;
-                    if (root.TryGetProperty("memoryThresholdMB", out var mt)) memoryThresholdMB = mt.GetInt32();
-                    if (root.TryGetProperty("webhookUrl", out var wh)) webhookUrl = wh.GetString() ?? "";
-                    if (root.TryGetProperty("useWindowsEventLog", out var wl)) useWindowsEventLog = wl.GetBoolean();
-                    if (root.TryGetProperty("useHangDetection", out var hd)) useHangDetection = hd.GetBoolean();
+                    if (config.MonitoringIntervalSec is int iv) monitoringInterval = iv * 1000;
+                    if (config.MemoryThresholdMB is int mt) memoryThresholdMB = mt;
+                    if (config.WebhookUrl is string wh) webhookUrl = wh;
+                    if (config.UseWindowsEventLog is bool wl) useWindowsEventLog = wl;
+                    if (config.UseHangDetection is bool hd) useHangDetection = hd;
 
+                    SyncSettingsControls();
                     SaveSettings();
                     Log($"Settings imported from {Path.GetFileName(ofd.FileName)}");
                 }
@@ -796,7 +942,15 @@ namespace ProcessGuardian
 
         private void Log(string message, Color? color = null)
         {
-            if (logBox.InvokeRequired) { logBox.Invoke(new Action(() => Log(message, color))); return; }
+            if (logBox == null || logBox.IsDisposed) return;
+            if (Environment.CurrentManagedThreadId != uiThreadId)
+            {
+                // 백그라운드 스레드: 핸들이 없거나(생성 전·종료 후) 파괴 중이면 UI에 쓰지 않는다.
+                if (!logBox.IsHandleCreated) return;
+                try { logBox.BeginInvoke(new Action(() => Log(message, color))); }
+                catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException) { }
+                return;
+            }
             logBox.SelectionStart = logBox.TextLength;
             logBox.SelectionLength = 0;
             logBox.SelectionColor = color ?? ColorText;
@@ -842,26 +996,44 @@ namespace ProcessGuardian
 
         private void ExitApp()
         {
+            // 감시 루프를 먼저 멈춘다. 예전에는 대상을 종료한 뒤에 취소해, 종료 대기(최대 5초) 사이
+            // 감시 루프가 "실행 안 됨"을 보고 방금 끈 프로세스를 다시 실행할 수 있었다.
+            cts?.Cancel();
+            SaveSettings();
             Log("Graceful shutdown initiated...");
             foreach (var slot in slots)
             {
-                if (!string.IsNullOrWhiteSpace(slot.Path))
+                if (string.IsNullOrWhiteSpace(slot.Path)) continue;
+                string targetName = Path.GetFileNameWithoutExtension(slot.Path);
+                string target = ProcessPathMatcher.Normalize(slot.Path);
+                Process[] processes;
+                try { processes = Process.GetProcessesByName(targetName); }
+                catch (Exception ex) { Log($"Failed to enumerate {targetName}: {ex.Message}", ColorStatusStopped); continue; }
+
+                foreach (var p in processes)
                 {
-                    try {
-                        string targetName = Path.GetFileNameWithoutExtension(slot.Path);
-                        foreach (var p in Process.GetProcessesByName(targetName))
+                    using (p)
+                    {
+                        try
                         {
-                            if (string.Equals(p.MainModule?.FileName, slot.Path, StringComparison.OrdinalIgnoreCase))
-                            {
-                                p.CloseMainWindow();
-                                if (!p.WaitForExit(5000)) p.Kill();
-                                Log($"Terminated: {targetName}");
-                            }
+                            if (!string.Equals(ProcessPathMatcher.Normalize(GetProcessImagePath(p)), target, StringComparison.OrdinalIgnoreCase)) continue;
+                            p.CloseMainWindow();
+                            if (!p.WaitForExit(5000)) p.Kill();
+                            Log($"Terminated: {targetName}");
                         }
-                    } catch { }
+                        catch (InvalidOperationException)
+                        {
+                            // 이미 종료됨.
+                        }
+                        catch (Win32Exception ex)
+                        {
+                            string msg = $"Failed to terminate {targetName}: {ex.Message}";
+                            Log(msg, ColorStatusStopped);
+                            LogToFile(msg);
+                        }
+                    }
                 }
             }
-            cts?.Cancel();
             trayIcon.Visible = false;
             Application.Exit();
         }
@@ -876,6 +1048,7 @@ namespace ProcessGuardian
                 ["Running"] = new[] { "RUNNING", "실행 중", "実行中", "运行中" },
                 ["Stopped"] = new[] { "STOPPED", "중지됨", "停止中", "已停止" },
                 ["Restarting"] = new[] { "RESTARTING...", "재시작 중...", "再起動中...", "正在重启..." },
+                ["Unverified"] = new[] { "UNVERIFIED", "확인 불가", "確認不可", "无法确认" },
                 ["Empty"] = new[] { "EMPTY", "비어 있음", "空", "空" },
                 ["Recovered"] = new[] { "recovered successfully.", "성공적으로 복구되었습니다.", "正常に復旧されました.", "成功恢复。" },
                 ["Open"] = new[] { "Open Dashboard", "대시보드 열기", "ダッシュボードを開く", "打开仪表板" },
@@ -914,7 +1087,7 @@ namespace ProcessGuardian
         {
             Panel card = (Panel)sender;
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            GraphicsPath path = GetRoundedRectanglePath(card.ClientRectangle, 14);
+            using GraphicsPath path = GetRoundedRectanglePath(card.ClientRectangle, 14);
             card.Region = new Region(path);
             using (Pen pen = new Pen(Color.FromArgb(50, 50, 62), 1)) { e.Graphics.DrawPath(pen, path); }
         }
@@ -967,9 +1140,8 @@ namespace ProcessGuardian
         public string Args { get; set; } = "";
         public string PreScript { get; set; } = "";
         public string PostScript { get; set; } = "";
-        public int FailureCount { get; set; } = 0;
-        public DateTime NextCheckTime { get; set; } = DateTime.MinValue;
-        public bool IsBackingOff { get; set; } = false;
+        public RestartTracker Restart { get; } = new RestartTracker();
+        public bool UnverifiedWarned { get; set; } = false;
         public long LastMemoryMB { get; set; } = 0;
         public double LastCpuPercent { get; set; } = 0;
         public bool IsHangDetectionEnabled { get; set; } = false;
@@ -984,12 +1156,6 @@ namespace ProcessGuardian
         public Button? BrowseBtn { get; set; }
         public Button? DeleteBtn { get; set; }
         public Label? SlotLabel { get; set; }
-    }
-
-    public class SlotData
-    {
-        public string Path { get; set; } = "";
-        public string Args { get; set; } = "";
     }
 
     internal class DarkModeRenderer : ToolStripProfessionalRenderer
@@ -1014,5 +1180,14 @@ namespace ProcessGuardian
         public static extern bool SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
         public const uint WM_NULL = 0x0000;
         public const uint SMTO_ABORTIFHUNG = 0x0002;
+
+        public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        public const int ERROR_INVALID_PARAMETER = 87;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern SafeProcessHandle OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "QueryFullProcessImageNameW")]
+        public static extern bool QueryFullProcessImageName(SafeProcessHandle hProcess, uint dwFlags, StringBuilder lpExeName, ref int lpdwSize);
     }
 }
